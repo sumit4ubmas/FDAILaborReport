@@ -3678,6 +3678,28 @@ window.LCI_ENGINE_BUNDLE = {"engine":"997d68ba17d6","src":"!function(f){typeof m
         const dp = App.base.result.meta.dataPeriod;
         return !f.stores && (f.from == null || f.from <= dp.start) && (f.to == null || f.to >= dp.end);
     }
+    function inPageWorker(src) {
+        const w = { onmessage: null, onerror: null, _dead: false, terminate() { w._dead = true; } };
+        const scope = new Proxy({
+            postMessage: (m) => setTimeout(() => { if (!w._dead && w.onmessage)
+                w.onmessage({ data: m }); }, 0),
+        }, {
+            get: (t, k) => (k in t ? t[k] : G[k]),
+            set: (t, k, v) => { if (k === 'onmessage' || k === 'onerror')
+                t[k] = v;
+            else
+                G[k] = v; return true; },
+            has: (t, k) => k in t || k in G,
+        });
+        new Function('self', src)(scope);
+        w.postMessage = (m) => setTimeout(() => {
+            if (w._dead || !scope.onmessage)
+                return;
+            Promise.resolve().then(() => scope.onmessage({ data: m })).catch((err) => { if (w.onerror)
+                w.onerror({ message: err && err.message }); });
+        }, 30);
+        return w;
+    }
     function ensureFilterEngine(quiet) {
         if (App.engineReady)
             return App.engineReady;
@@ -3693,10 +3715,20 @@ window.LCI_ENGINE_BUNDLE = {"engine":"997d68ba17d6","src":"!function(f){typeof m
                 if (!quiet)
                     busy('Preparing filters — loading the data model (first time only)…');
                 let worker;
-                if (FILE_MODE) {
+                if (FILE_MODE || G.LCI_ENGINE_BUNDLE) {
                     if (!G.LCI_ENGINE_BUNDLE)
                         await new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'js/engine.bundle.js'; s.onload = ok; s.onerror = () => no(new Error('js/engine.bundle.js is missing. Re-run tools/build-snapshot.js.')); document.head.appendChild(s); });
-                    worker = new Worker(URL.createObjectURL(new Blob([G.LCI_ENGINE_BUNDLE.src], { type: 'text/javascript' })));
+                    if (App._inPage)
+                        worker = inPageWorker(G.LCI_ENGINE_BUNDLE.src);
+                    else {
+                        try {
+                            worker = new Worker(URL.createObjectURL(new Blob([G.LCI_ENGINE_BUNDLE.src], { type: 'text/javascript' })));
+                        }
+                        catch (e) {
+                            App._inPage = true;
+                            worker = inPageWorker(G.LCI_ENGINE_BUNDLE.src);
+                        }
+                    }
                 }
                 else
                     worker = new Worker('js/worker.js');
@@ -3713,7 +3745,15 @@ window.LCI_ENGINE_BUNDLE = {"engine":"997d68ba17d6","src":"!function(f){typeof m
                         m.error ? p.reject(new Error(m.error)) : p.resolve(m.data);
                     }
                 } };
-                worker.onerror = (e) => reject(new Error(e.message || 'The filter engine stopped unexpectedly.'));
+                worker.onerror = (e) => {
+                    if (!App._inPage && G.LCI_ENGINE_BUNDLE && !App._modelLoaded) {
+                        App._inPage = true;
+                        App.engineReady = null;
+                        ensureFilterEngine(quiet).then(resolve, reject);
+                        return;
+                    }
+                    reject(new Error(e.message || 'The filter engine stopped unexpectedly.'));
+                };
                 const chunks = [];
                 for (let i = 0; i < ds.snapshot.modelParts; i++)
                     chunks.push(await loadPart(ds, 'model' + i));
@@ -3731,6 +3771,7 @@ window.LCI_ENGINE_BUNDLE = {"engine":"997d68ba17d6","src":"!function(f){typeof m
     }
     function filterMessage(m) {
         if (m.type === 'modelReady') {
+            App._modelLoaded = true;
             if (App._modelReady)
                 App._modelReady();
             return true;
